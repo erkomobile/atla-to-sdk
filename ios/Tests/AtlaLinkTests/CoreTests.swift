@@ -1,0 +1,223 @@
+import XCTest
+@testable import AtlaLink
+
+// Fakes ─────────────────────────────────────────────────────────────────────────────────────────────
+
+final class FakeTransport: Transport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var replies: [Result<HTTPReply, Error>]
+    private(set) var bodies: [[String: String]] = []
+    private(set) var headers: [[String: String]] = []
+    private(set) var urls: [URL] = []
+    var delayNanos: UInt64 = 0
+
+    init(_ replies: [Result<HTTPReply, Error>]) { self.replies = replies }
+
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return bodies.count }
+
+    private func record(_ url: URL, _ headers: [String: String], _ body: Data) -> Result<HTTPReply, Error> {
+        lock.lock(); defer { lock.unlock() }
+        urls.append(url)
+        self.headers.append(headers)
+        bodies.append((try? JSONSerialization.jsonObject(with: body) as? [String: String]) ?? [:])
+        return replies.isEmpty ? .success(HTTPReply(status: 404, headers: [:], body: Data())) : replies.removeFirst()
+    }
+
+    func post(_ url: URL, headers: [String: String], body: Data) async throws -> HTTPReply {
+        let r = record(url, headers, body)
+        if delayNanos > 0 { try? await Task.sleep(nanoseconds: delayNanos) }
+        return try r.get()
+    }
+}
+
+final class MemStore: KeyValueStore, @unchecked Sendable {
+    private var d: [String: Data] = [:]
+    private var b: [String: Bool] = [:]
+    func data(forKey key: String) -> Data? { d[key] }
+    func set(_ data: Data?, forKey key: String) { d[key] = data }
+    func bool(forKey key: String) -> Bool { b[key] ?? false }
+    func set(_ value: Bool, forKey key: String) { b[key] = value }
+}
+
+final class FakePasteboard: PasteboardReading, @unchecked Sendable {
+    var content: String?
+    var reads = 0
+    var cleared = false
+    init(_ c: String?) { content = c }
+    @MainActor func probableURLString() async -> String? { reads += 1; return content }
+    @MainActor func clear(ifEquals s: String) { if content == s { content = nil; cleared = true } }
+}
+
+final class TestClock: @unchecked Sendable {
+    var t = Date(timeIntervalSince1970: 1_800_000_000)
+}
+
+func ok(_ slug: String = "winter", match: String = "direct", params: [String: String] = ["screen": "paywall"]) -> Result<HTTPReply, Error> {
+    let body = try! JSONSerialization.data(withJSONObject: ["slug": slug, "params": params, "match": match, "linkId": "f4ef43c1-2c72-49ad-8516-b9a7e5c35c64"])
+    return .success(HTTPReply(status: 200, headers: [:], body: body))
+}
+
+func status(_ s: Int, _ h: [String: String] = [:]) -> Result<HTTPReply, Error> { .success(HTTPReply(status: s, headers: h, body: Data())) }
+
+let offline: Result<HTTPReply, Error> = .failure(URLError(.notConnectedToInternet))
+let tokenURL = "https://myapp.atla.mobile/winter?atla_t=Ab3_-xYz09QwErTy"
+
+// Tests ─────────────────────────────────────────────────────────────────────────────────────────────
+
+final class CoreTests: XCTestCase {
+    private func core(_ t: FakeTransport, store: KeyValueStore = MemStore(), clock: TestClock = TestClock(), mode: AtlaLink.ClipboardMode = .automatic,
+                      hosts: [String] = []) -> Core {
+        let cfg = Config(key: "atla_pk_test_AAAAAAAAAAAAAAAAAAAAAAAA_AAAAAA", baseURL: URL(string: "https://api.example.test/v1")!, platform: "ios",
+                         sdkVersion: "1.0.0", clipboard: mode, clearClipboardAfterMatch: true, linkHosts: hosts)
+        return Core(config: cfg, transport: t, store: store, sleep: { _ in }, now: { clock.t })
+    }
+
+    func testDirectOpenSendsContractAndDecodes() async {
+        let t = FakeTransport([ok()])
+        let c = core(t)
+        let out = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        XCTAssertEqual(out, .matched(AtlaDeepLink(slug: "winter", params: ["screen": "paywall"], match: .direct, linkId: "f4ef43c1-2c72-49ad-8516-b9a7e5c35c64")))
+        XCTAssertEqual(t.urls.first?.absoluteString, "https://api.example.test/v1/deeplink/resolve")
+        XCTAssertEqual(t.bodies.first, ["url": "https://myapp.atla.mobile/winter", "platform": "ios", "sdkVersion": "1.0.0"])
+        XCTAssertEqual(t.headers.first?["Authorization"], "Bearer atla_pk_test_AAAAAAAAAAAAAAAAAAAAAAAA_AAAAAA")
+        if case .matched(let l) = out { XCTAssertEqual(l.path, "/winter"); XCTAssertFalse(l.isFirstOpen) }
+    }
+
+    func testEmptyParamsDecode() throws {
+        let l = try JSONDecoder().decode(AtlaDeepLink.self, from: Data(#"{"slug":"x","params":{},"match":"clipboard","linkId":"id"}"#.utf8))
+        XCTAssertEqual(l.params, [:])
+        XCTAssertTrue(l.isFirstOpen)
+    }
+
+    func testConcurrentCallsShareOneRequestAndRepeatIsIgnored() async {
+        let t = FakeTransport([ok(), ok()])
+        t.delayNanos = 50_000_000
+        let c = core(t)
+        async let a = c.resolve(.url("https://myapp.atla.mobile/winter"))
+        async let b = c.resolve(.url("https://myapp.atla.mobile/winter"))
+        let (ra, rb) = await (a, b)
+        XCTAssertEqual(ra, rb)
+        XCTAssertEqual(t.calls, 1, "onOpenURL + continueUserActivity for the same open → one request")
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        XCTAssertEqual(t.calls, 1, "repeat within the duplicate window")
+    }
+
+    func testRepeatAfterWindowResolvesAgain() async {
+        let clock = TestClock()
+        let t = FakeTransport([ok(), ok()])
+        let c = core(t, clock: clock)
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        clock.t = clock.t.addingTimeInterval(10)
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        XCTAssertEqual(t.calls, 2, "a later tap is a new open")
+    }
+
+    func testRetriesServerErrorsButNotClientErrors() async {
+        let t = FakeTransport([status(503), status(429, ["retry-after": "2"]), ok()])
+        let c = core(t)
+        let out = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        if case .matched = out {} else { XCTFail("matched after retries") }
+        XCTAssertEqual(t.calls, 3)
+
+        let t2 = FakeTransport([status(404), ok()])
+        let out2 = await core(t2).resolve(.url("https://myapp.atla.mobile/missing"))
+        XCTAssertEqual(out2, .noMatch)
+        XCTAssertEqual(t2.calls, 1, "404 is final")
+    }
+
+    func testOfflineQueuesAndFlushDelivers() async {
+        let store = MemStore()
+        let t = FakeTransport([offline, offline, offline, offline])
+        let c = core(t, store: store)
+        let out = await c.resolve(.clipboard(tokenURL))
+        XCTAssertEqual(out, .retryLater)
+        XCTAssertEqual(t.calls, 4, "maxAttempts")
+        let q = await c.queuedCount()
+        XCTAssertEqual(q, 1)
+
+        let t2 = FakeTransport([ok(match: "clipboard")])
+        let c2 = core(t2, store: store) // next launch, same storage
+        let got = expectation(description: "delivered")
+        await c2.setHandler { l in XCTAssertEqual(l.match, .clipboard); got.fulfill() }
+        await c2.flush()
+        await fulfillment(of: [got], timeout: 2)
+        let q2 = await c2.queuedCount()
+        XCTAssertEqual(q2, 0)
+        XCTAssertEqual(t2.bodies.first?["clipboardToken"], tokenURL)
+    }
+
+    func testQueueExpires() async {
+        let store = MemStore()
+        let clock = TestClock()
+        let c = core(FakeTransport([offline, offline, offline, offline]), store: store, clock: clock)
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        clock.t = clock.t.addingTimeInterval(25 * 3600)
+        let t2 = FakeTransport([ok()])
+        let c2 = core(t2, store: store, clock: clock)
+        await c2.flush()
+        XCTAssertEqual(t2.calls, 0, "older than 24 h — dropped")
+    }
+
+    func testHandlerReceivesLinksThatArrivedEarlier() async {
+        let c = core(FakeTransport([ok()]))
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        let got = expectation(description: "buffered link")
+        await c.setHandler { l in XCTAssertEqual(l.slug, "winter"); got.fulfill() }
+        await fulfillment(of: [got], timeout: 2)
+    }
+
+    @MainActor
+    func testFirstOpenReadsPasteboardOnceAndClears() async {
+        let store = MemStore()
+        let t = FakeTransport([ok(match: "clipboard")])
+        let pb = FakePasteboard(tokenURL)
+        let c = core(t, store: store, hosts: ["myapp.atla.mobile"])
+        await c.firstOpen(pasteboard: pb)
+        XCTAssertEqual(t.bodies.first?["clipboardToken"], tokenURL)
+        XCTAssertTrue(pb.cleared)
+        pb.content = tokenURL
+        await core(t, store: store).firstOpen(pasteboard: pb)
+        XCTAssertEqual(pb.reads, 1, "never again after the first launch")
+        XCTAssertEqual(t.calls, 1)
+    }
+
+    @MainActor
+    func testFirstOpenSkipsWhenNoTokenOrDirectOrOtherHost() async {
+        let cases: [(String?, AtlaLink.ClipboardMode, [String])] = [
+            ("https://example.com/hello", .automatic, []),
+            ("https://myapp.atla.mobile/winter?atla_t=short", .automatic, []),
+            (tokenURL, .automatic, ["other.atla.mobile"]),
+            (tokenURL, .manual, []),
+            (tokenURL, .off, []),
+            (nil, .automatic, []),
+        ]
+        for (content, mode, hosts) in cases {
+            let t = FakeTransport([ok(match: "clipboard")])
+            await core(t, mode: mode, hosts: hosts).firstOpen(pasteboard: FakePasteboard(content))
+            XCTAssertEqual(t.calls, 0, "\(String(describing: content)) \(mode)")
+        }
+        let t = FakeTransport([ok(), ok(match: "clipboard")])
+        let pb = FakePasteboard(tokenURL)
+        let c = core(t)
+        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        await c.firstOpen(pasteboard: pb)
+        XCTAssertEqual(pb.reads, 0, "opened by a Universal Link — no pasteboard read")
+    }
+
+    func testManualPaste() async {
+        let t = FakeTransport([ok(match: "clipboard")])
+        let c = core(t, mode: .manual)
+        await c.pasted("  " + tokenURL + "\n")
+        XCTAssertEqual(t.bodies.first?["clipboardToken"], tokenURL)
+        await c.pasted("hello")
+        XCTAssertEqual(t.calls, 1)
+    }
+
+    func testTokenPattern() {
+        XCTAssertTrue(Token.isToken("Ab3_-xYz09QwErTy"))
+        XCTAssertFalse(Token.isToken("Ab3_-xYz09QwErT"))
+        XCTAssertFalse(Token.isToken("Ab3_-xYz09QwErT="))
+        XCTAssertNil(Token.clipboardCandidate("http://myapp.atla.mobile/x?atla_t=Ab3_-xYz09QwErTy", hosts: []), "https only")
+        XCTAssertEqual(Token.clipboardCandidate(tokenURL, hosts: ["myapp.atla.mobile"]), tokenURL)
+    }
+}

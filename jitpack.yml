@@ -1,0 +1,5 @@
+# JitPack builds the Android library from the android/ folder (AGP 8 needs Java 17).
+jdk:
+  - openjdk17
+install:
+  - cd android && ./gradlew clean :atlalink:build :atlalink:publishToMavenLocal -x test
