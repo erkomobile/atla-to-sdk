@@ -191,6 +191,44 @@ Referrer once and sends it only if it carries an `atla_t` token; organic install
 - Offline: the request is kept (max 10, 24 hours) and sent when the network is back or on the next launch.
 - No match (unknown or paused link, used or expired token) is not retried and does not call `onLink`.
 
+## Using AtlaLink inside another SDK
+
+AtlaLink has no knowledge of any other SDK and adds no keys or prefixes: `params` arrive exactly as written in the atla.to panel.
+If your company ships its own SDK, embed AtlaLink and keep one owner for each job:
+
+| Job | Who does it |
+|---|---|
+| `configure(publishableKey:)` — once, at launch | your SDK (take the key from your own setup call) |
+| `onLink` — the single callback | your SDK; translate `slug` / `params` into your own routing and expose your own callback to the app |
+| Forward Universal / App Links (`handle(url)` · `handle(activity)` · `handle(intent)`) | your SDK, from the hooks it already receives |
+| Clipboard on first launch (iOS) | AtlaLink by default; if your SDK shows its own paste screen, set `clipboard = .manual` and call `handlePasted(_:)` |
+| Install Referrer (Android) | AtlaLink by default; set `installReferrer = false` only if your SDK already reads it and calls the API itself |
+
+Rules: register exactly one `onLink` handler (the last registration wins), and do not let the app register its own. Links that arrive before
+`onLink` is registered are kept and delivered on registration, so cold starts are safe.
+
+```swift
+// iOS — inside your SDK
+public enum MySDK {
+    public static func start(atlaKey: String, onRoute: @escaping @MainActor @Sendable (String, [String: String]) -> Void) {
+        AtlaLink.configure(publishableKey: atlaKey)
+        AtlaLink.onLink { link in onRoute(link.slug, link.params) }
+    }
+    @discardableResult public static func open(_ url: URL) -> Bool { AtlaLink.handle(url) }
+}
+```
+
+```kotlin
+// Android — inside your SDK
+object MySdk {
+    fun start(context: Context, atlaKey: String, onRoute: (String, Map<String, String>) -> Unit) {
+        AtlaLink.configure(context, atlaKey)
+        AtlaLink.onLink { link -> onRoute(link.slug, link.params) }
+    }
+    fun open(intent: Intent?): Boolean = AtlaLink.handle(intent)
+}
+```
+
 ## Without the SDK
 
 Your app can call the API directly: `POST https://api.atla.to/v1/deeplink/resolve` with `Authorization: Bearer atla_pk_live_…` and one of
