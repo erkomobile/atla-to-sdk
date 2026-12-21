@@ -163,7 +163,7 @@ class CoreTest {
         assertNull(Token.fromReferrer("atla_t=short"))
         assertNull(Token.fromReferrer("utm_source=google-play"))
         val c = core(FakeTransport(), hosts = listOf("myapp.atla.mobile"))
-        assertTrue(c.acceptsUrl("https", "ARDRAW.atla.mobile"))
+        assertTrue("host match is case-insensitive", c.acceptsUrl("https", "MYAPP.atla.mobile"))
         assertFalse(c.acceptsUrl("http", "myapp.atla.mobile"))
         assertFalse(c.acceptsUrl("https", "other.atla.mobile"))
     }
