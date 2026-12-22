@@ -2,10 +2,11 @@
 // (pasteboard link copied by the atla.to download page). No probabilistic matching.
 import Foundation
 import Network
+import os
 
 public enum AtlaLink {
     /// SDK version sent as `sdkVersion` (shown in atla.to → app → Setup → SDK).
-    public static let version = "1.0.1"
+    public static let version = "1.1.0"
 
     /// First-open pasteboard behaviour (iPhone only).
     public enum ClipboardMode: Sendable {
@@ -34,13 +35,15 @@ public enum AtlaLink {
         /// API address. Change only for testing against a staging server.
         public var apiBaseURL: URL = URL(string: "https://api.atla.to/v1")!
         public var clipboard: ClipboardMode = .automatic
-        /// After a pasteboard match, clear the pasteboard if it still holds that link.
+        /// After a match, clear the pasteboard if it was not changed in the meantime (also after `resolvePasted` / `handlePasted`).
         public var clearClipboardAfterMatch = true
         /// Your link host(s), for example `["myapp.atla.mobile"]`. Empty = accept any https link (the server still checks the host).
         public var linkHosts: [String] = []
         /// Set to `false` when the user already had your app before this version (for example, saved data exists). The SDK cannot tell an update
         /// from a new install, so without this an updating user may be asked for paste permission once.
         public var isNewInstall = true
+        /// Writes requests, HTTP status and matches to the system log (subsystem `to.atla.link`). Keys, tokens and parameter values are never written.
+        public var debugLogging = false
         public init() {}
     }
 
@@ -48,7 +51,9 @@ public enum AtlaLink {
     public static func configure(publishableKey: String, options: Options = Options()) {
         let cfg = Config(key: publishableKey, baseURL: options.apiBaseURL, platform: "ios", sdkVersion: version, clipboard: options.clipboard,
                          clearClipboardAfterMatch: options.clearClipboardAfterMatch, linkHosts: options.linkHosts.map { $0.lowercased() }, isNewInstall: options.isNewInstall)
-        let core = Core(config: cfg, transport: URLSessionTransport(timeout: 10), store: DefaultsStore())
+        let debug = options.debugLogging
+        let log: @Sendable (String) -> Void = { line in if debug { logger.log("\(line, privacy: .public)") } }
+        let core = Core(config: cfg, transport: URLSessionTransport(timeout: 10), store: DefaultsStore(), log: log)
         Registry.shared.install(core)
     }
 
@@ -77,16 +82,27 @@ public enum AtlaLink {
 
     /// `ClipboardMode.manual`: pass the pasted string (for example from `UIPasteControl`). Use `resolvePasted(_:timeout:)` to learn the result.
     public static func handlePasted(_ string: String) {
-        Registry.shared.run { _ = await $0.pasted(string) }
+        Registry.shared.run { _ = await $0.pasted(string, pasteboard: Registry.systemPasteboard()) }
     }
 
     /// `ClipboardMode.manual`: like `handlePasted(_:)`, but returns the result, so a paste screen can close at once when nothing matches.
     /// Returns `.pending` after `timeout` seconds; the request goes on in the background.
     public static func resolvePasted(_ string: String, timeout: TimeInterval = 5) async -> ClipboardResult {
         await firstResult(timeout: timeout) { done in
-            Registry.shared.run { done(ClipboardResult(await $0.pasted(string))) }
+            Registry.shared.run { done(ClipboardResult(await $0.pasted(string, pasteboard: Registry.systemPasteboard()))) }
         }
     }
+
+    /// Should the app show its paste screen (or call `checkClipboard()`)? Shows nothing to the user and does not read the clipboard.
+    /// `true` only on the first launch of a new install, when no link opened the app and the clipboard holds a probable web link — which may still
+    /// turn out not to be an atla.to link. Call after `configure`.
+    public static func hasPendingInstallLink() async -> Bool {
+        await withCheckedContinuation { c in
+            Registry.shared.run { c.resume(returning: await $0.hasPendingInstallLink(pasteboard: Registry.systemPasteboard())) }
+        }
+    }
+
+    private static let logger = Logger(subsystem: "to.atla.link", category: "AtlaLink")
 
     /// `ClipboardMode.onDemand`: run the first-open pasteboard check now. Works once per install; later calls return `.noMatch` and read nothing.
     /// Waits for the user's answer if iOS shows "Allow Paste".

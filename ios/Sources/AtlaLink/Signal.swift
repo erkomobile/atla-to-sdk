@@ -13,6 +13,16 @@ enum Signal: Hashable, Codable, Sendable {
         }
     }
 
+    /// For the debug log: never the token or the query.
+    var logName: String {
+        switch self {
+        case .url(let u):
+            let c = URLComponents(string: u)
+            return "link \(c?.host ?? "")\(c?.path ?? "")"
+        case .clipboard: return "clipboard link"
+        }
+    }
+
     func body(platform: String, sdkVersion: String) -> [String: String] {
         var b = ["platform": platform, "sdkVersion": sdkVersion]
         switch self {

@@ -43,9 +43,13 @@ final class FakePasteboard: PasteboardReading, @unchecked Sendable {
     var content: String?
     var reads = 0
     var cleared = false
+    var detections = 0
+    private var marked = false
     init(_ c: String?) { content = c }
     @MainActor func probableURLString() async -> String? { reads += 1; return content }
-    @MainActor func clear(ifEquals s: String) { if content == s { content = nil; cleared = true } }
+    @MainActor func hasProbableURL() async -> Bool { detections += 1; return content?.hasPrefix("https://") ?? false }
+    @MainActor func markPasted() async { marked = content?.hasPrefix("https://") ?? false }
+    @MainActor func clear(ifEquals s: String) { if reads == 0 && !marked { return }; if content == s { content = nil; cleared = true } }
 }
 
 final class TestClock: @unchecked Sendable {
@@ -66,10 +70,11 @@ let tokenURL = "https://myapp.atla.mobile/winter?atla_t=Ab3_-xYz09QwErTy"
 
 final class CoreTests: XCTestCase {
     private func core(_ t: FakeTransport, store: KeyValueStore = MemStore(), clock: TestClock = TestClock(), mode: AtlaLink.ClipboardMode = .automatic,
-                      hosts: [String] = [], newInstall: Bool = true) -> Core {
+                      hosts: [String] = [], newInstall: Bool = true,
+                      log: @escaping @Sendable (String) -> Void = { _ in }) -> Core {
         let cfg = Config(key: "atla_pk_test_AAAAAAAAAAAAAAAAAAAAAAAA_AAAAAA", baseURL: URL(string: "https://api.example.test/v1")!, platform: "ios",
                          sdkVersion: "1.0.0", clipboard: mode, clearClipboardAfterMatch: true, linkHosts: hosts, isNewInstall: newInstall)
-        return Core(config: cfg, transport: t, store: store, sleep: { _ in }, now: { clock.t })
+        return Core(config: cfg, transport: t, store: store, sleep: { _ in }, now: { clock.t }, log: log)
     }
 
     func testDirectOpenSendsContractAndDecodes() async {
@@ -261,6 +266,67 @@ final class CoreTests: XCTestCase {
             await core(FakeTransport([]), store: store, mode: mode).firstOpen(pasteboard: pb, requested: true) // a later launch
             XCTAssertEqual(pb.reads, 0, "\(mode)")
         }
+    }
+
+    @MainActor
+    func testPendingInstallLinkNeverReads() async {
+        for mode in [AtlaLink.ClipboardMode.manual, .onDemand] {
+            let store = MemStore()
+            let pb = FakePasteboard(tokenURL)
+            let c = core(FakeTransport([ok(match: "clipboard")]), store: store, mode: mode)
+            await c.firstOpen(pasteboard: pb) // the automatic call at launch
+            let first = await c.hasPendingInstallLink(pasteboard: pb)
+            XCTAssertTrue(first, "\(mode)")
+            XCTAssertEqual(pb.reads, 0)
+        }
+        let pb = FakePasteboard(tokenURL)
+        let off = await core(FakeTransport([]), mode: .off).hasPendingInstallLink(pasteboard: pb)
+        let old = await core(FakeTransport([]), mode: .manual, newInstall: false).hasPendingInstallLink(pasteboard: pb)
+        let none = await core(FakeTransport([]), mode: .manual).hasPendingInstallLink(pasteboard: FakePasteboard("hello"))
+        XCTAssertFalse(off); XCTAssertFalse(old); XCTAssertFalse(none)
+        let direct = core(FakeTransport([ok()]), mode: .manual)
+        await direct.resolve(.url("https://myapp.atla.mobile/winter"))
+        let d = await direct.hasPendingInstallLink(pasteboard: pb)
+        XCTAssertFalse(d, "opened by a link")
+    }
+
+    @MainActor
+    func testPendingInstallLinkInManualModeSurvivesLaunchCheckAndEndsAfterPasteOrLaunch() async {
+        let store = MemStore()
+        let pb = FakePasteboard(tokenURL)
+        let c = core(FakeTransport([ok(match: "clipboard")]), store: store, mode: .manual)
+        await c.firstOpen(pasteboard: pb)
+        let a = await c.hasPendingInstallLink(pasteboard: pb)
+        XCTAssertTrue(a, "the app may ask later than 0.6 s after launch")
+        _ = await c.pasted(tokenURL, pasteboard: pb)
+        XCTAssertTrue(pb.cleared, "cleared after a pasted match")
+        pb.content = tokenURL
+        let b = await c.hasPendingInstallLink(pasteboard: pb)
+        XCTAssertFalse(b, "a paste was handled")
+        let next = await core(FakeTransport([]), store: store, mode: .manual).hasPendingInstallLink(pasteboard: pb)
+        XCTAssertFalse(next, "first launch only")
+        XCTAssertEqual(pb.reads, 0)
+    }
+
+    @MainActor
+    func testPasteKeepsClipboardWithoutMatchOrWithoutLink() async {
+        let pb = FakePasteboard(tokenURL)
+        _ = await core(FakeTransport([status(404)]), mode: .manual).pasted(tokenURL, pasteboard: pb)
+        XCTAssertFalse(pb.cleared, "no match")
+        let note = FakePasteboard("my note")
+        _ = await core(FakeTransport([ok(match: "clipboard")]), mode: .manual).pasted(tokenURL, pasteboard: note)
+        XCTAssertEqual(note.content, "my note", "text came from elsewhere — the clipboard is not ours")
+    }
+
+    func testDebugLogHasNoSecrets() async {
+        final class Lines: @unchecked Sendable { let l = NSLock(); var v: [String] = []; func add(_ s: String) { l.lock(); v.append(s); l.unlock() } }
+        let lines = Lines()
+        let c = core(FakeTransport([offline, ok(match: "clipboard"), status(404)]), mode: .manual, log: { lines.add($0) })
+        _ = await c.pasted(tokenURL)
+        _ = await c.resolve(.url("https://myapp.atla.mobile/x?atla_t=Ab3_-xYz09QwErTy"))
+        let all = lines.v.joined(separator: "\n")
+        XCTAssertTrue(all.contains("HTTP 200") && all.contains("HTTP 404") && all.contains("matched /winter (clipboard)"), all)
+        for secret in ["Ab3_-xYz09QwErTy", "atla_pk", "paywall"] { XCTAssertFalse(all.contains(secret), secret) }
     }
 
     func testPrivacyManifestIsBundledAndValid() throws {

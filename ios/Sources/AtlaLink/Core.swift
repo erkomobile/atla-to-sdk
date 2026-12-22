@@ -21,6 +21,10 @@ struct Config: Sendable {
 /// Reads the system pasteboard. Implementations must not trigger a paste prompt unless a probable web URL is there.
 protocol PasteboardReading: Sendable {
     @MainActor func probableURLString() async -> String?
+    /// Pattern detection only — never shows a prompt, never reads the content.
+    @MainActor func hasProbableURL() async -> Bool
+    /// The user just pasted: remember the current pasteboard (only if it holds a probable web URL), so `clear` can remove it after a match.
+    @MainActor func markPasted() async
     @MainActor func clear(ifEquals s: String)
 }
 
@@ -39,22 +43,30 @@ actor Core {
     private let store: KeyValueStore
     private let sleep: @Sendable (Double) async -> Void
     private let now: @Sendable () -> Date
+    private let log: @Sendable (String) -> Void
 
     private var handler: (@MainActor @Sendable (AtlaDeepLink) -> Void)?
     private var buffered: [AtlaDeepLink] = []
     private var inFlight: [String: Task<Outcome, Never>] = [:]
     private var recent: [String: (at: Date, link: AtlaDeepLink)] = [:]
     private var directSeen = false
+    /// The first-open check has not run in an earlier launch.
+    private let firstLaunch: Bool
+    /// The pasteboard was checked (or a paste was handled) in this launch.
+    private var checked = false
     private(set) var requestCount = 0
 
     init(config: Config, transport: Transport, store: KeyValueStore,
          sleep: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
-         now: @escaping @Sendable () -> Date = { Date() }) {
+         now: @escaping @Sendable () -> Date = { Date() },
+         log: @escaping @Sendable (String) -> Void = { _ in }) {
         self.config = config
         self.transport = transport
         self.store = store
         self.sleep = sleep
         self.now = now
+        self.log = log
+        self.firstLaunch = !store.bool(forKey: Self.firstOpenKey)
     }
 
     // MARK: handler
@@ -92,9 +104,12 @@ actor Core {
         switch out {
         case .matched(let l):
             recent[s.key] = (now(), l)
+            log("matched /\(l.slug) (\(l.match.rawValue)), \(l.params.count) params" + (handler == nil ? " — kept until onLink is set" : ""))
             deliver(l)
-        case .retryLater: enqueue(s)
-        case .noMatch: break
+        case .retryLater:
+            enqueue(s)
+            log("resolve \(s.logName): kept, retried when the network is back or on the next launch")
+        case .noMatch: log("resolve \(s.logName): no match")
         }
         return out
     }
@@ -110,6 +125,7 @@ actor Core {
             var wait = delay
             do {
                 let r = try await transport.post(url, headers: headers, body: body)
+                log("resolve \(s.logName): HTTP \(r.status), attempt \(attempt)")
                 switch r.status {
                 case 200:
                     if let l = try? JSONDecoder().decode(AtlaDeepLink.self, from: r.body) { return .matched(l) }
@@ -120,7 +136,7 @@ actor Core {
                     if let ra = r.headers["retry-after"], let sec = Double(ra) { wait = min(max(sec, delay), 30) }
                 }
             } catch {
-                // URLError (offline, timeout, DNS…) — retried
+                log("resolve \(s.logName): no connection (\((error as NSError).code)), attempt \(attempt)") // offline, timeout, DNS… — retried
             }
             if attempt < config.maxAttempts {
                 await sleep(wait)
@@ -167,6 +183,7 @@ actor Core {
         if store.bool(forKey: Self.firstOpenKey) { return .noMatch }
         if config.isNewInstall, config.clipboard == .onDemand, !requested { return .noMatch }
         store.set(true, forKey: Self.firstOpenKey)
+        if config.clipboard != .manual { checked = true }
         guard config.isNewInstall, !directSeen, config.clipboard == .automatic || config.clipboard == .onDemand, let pb = pasteboard else { return .noMatch }
         guard let raw = await pb.probableURLString(), let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return .noMatch }
         let out = await resolve(.clipboard(candidate))
@@ -177,8 +194,22 @@ actor Core {
     }
 
     /// Manual mode (UIPasteControl / paste button): the app passes what the user pasted.
-    func pasted(_ raw: String) async -> Outcome {
-        guard let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return .noMatch }
-        return await resolve(.clipboard(candidate))
+    func pasted(_ raw: String, pasteboard: PasteboardReading? = nil) async -> Outcome {
+        checked = true
+        guard let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else {
+            log("pasted text is not an atla.to first-open link")
+            return .noMatch
+        }
+        if config.clearClipboardAfterMatch { await pasteboard?.markPasted() }
+        let out = await resolve(.clipboard(candidate))
+        if case .matched = out, config.clearClipboardAfterMatch { await pasteboard?.clear(ifEquals: raw) }
+        return out
+    }
+
+    /// True only while a first-open link is still possible: first launch, new install, not opened by a link, not checked yet, probable web URL there.
+    func hasPendingInstallLink(pasteboard: PasteboardReading?) async -> Bool {
+        guard firstLaunch, config.isNewInstall, config.clipboard != .off, !directSeen, !checked, let pb = pasteboard else { return false }
+        let found = await pb.hasProbableURL()
+        return found && !directSeen && !checked
     }
 }

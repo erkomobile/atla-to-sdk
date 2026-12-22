@@ -22,12 +22,12 @@ app — and it only resolves links of this app. It is not your account API key.
 
 ### Install
 
-Xcode › File › Add Package Dependencies › `https://github.com/erkomobile/atla-to-sdk` › Dependency Rule: Up to Next Major, `1.0.1`.
+Xcode › File › Add Package Dependencies › `https://github.com/erkomobile/atla-to-sdk` › Dependency Rule: Up to Next Major, `1.1.0`.
 
 Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/erkomobile/atla-to-sdk", from: "1.0.1")
+.package(url: "https://github.com/erkomobile/atla-to-sdk", from: "1.1.0")
 // target dependency:
 .product(name: "AtlaLink", package: "atla-to-sdk")
 ```
@@ -136,15 +136,53 @@ await AtlaLink.checkClipboard()        // a match also arrives in onLink
 **Your app has its own paste screen?** Use `.manual`; `resolvePasted` tells you when to close it:
 
 ```swift
+// Shows nothing to the user; true only on the first launch of a new install with a probable web link on the clipboard
+if await AtlaLink.hasPendingInstallLink() { showPasteScreen() } else { showOnboarding() }
+
+// The user pasted
 switch await AtlaLink.resolvePasted(text) {
-case .matched: break                   // onLink opens the page — do not route here too
+case .matched: closePasteScreen()      // onLink opens the page — do not route here too
 case .noMatch: showOnboarding()        // not an atla.to link, or already used / expired
 case .pending: showOnboarding()        // no answer in 5 s (timeout: parameter); a match can still arrive in onLink
 }
 ```
 
+After a match the SDK clears the clipboard if it was not changed in the meantime (`clearClipboardAfterMatch`).
+
+A matched link comes back from `resolvePasted` **and** in `onLink`. Route it in one place. If you route from `.matched`, skip the one `onLink` with
+the same `linkId` and `.clipboard`. After `.pending` the link comes only in `onLink`.
+
 **Updating users.** iOS does not tell the SDK whether a first launch is a new install or an update. Without `isNewInstall = false`, a person who
 updates to your first version with AtlaLink may see "Allow Paste" once if a web link is on the clipboard.
+
+### Present screens at the right time
+
+- **Cold start:** `onLink` can run before your first screen is on. Presenting at once may show a blank screen or crash. Keep the link and open
+  it when your main screen is ready:
+
+  ```swift
+  @MainActor final class LinkInbox {
+      static let shared = LinkInbox()
+      private var waiting: AtlaDeepLink?
+      private var ready = false
+
+      func receive(_ link: AtlaDeepLink) { if ready { Router.shared.open(link.path, params: link.params) } else { waiting = link } }
+
+      func mainScreenIsReady() {          // viewDidAppear / .onAppear of your main screen, after launch transitions
+          ready = true
+          if let link = waiting { waiting = nil; Router.shared.open(link.path, params: link.params) }
+      }
+  }
+
+  AtlaLink.onLink { LinkInbox.shared.receive($0) }
+  ```
+- **Paste screen:** close it first and open the link's screen when the closing animation has finished (`onDismiss`, `dismiss(animated:completion:)`).
+  A screen presented while another one closes is lost.
+
+### Debug log
+
+`o.debugLogging = true` writes each request, HTTP status and match to the system log (Console, subsystem `to.atla.link`). Keys, tokens and
+parameter values are never written.
 
 ### Privacy manifest
 
@@ -167,7 +205,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.erkomobile:atla-to-sdk:1.0.1")
+    implementation("com.github.erkomobile:atla-to-sdk:1.1.0")
 }
 ```
 
@@ -280,6 +318,9 @@ clipboard / referrer once, retries and duplicate protection are up to your app.
 5. atla.to → your app → Setup → SDK shows **Connected** with the last request; the link row shows opens and installs.
 
 ## Changelog
+
+**1.1.0** — iOS: `hasPendingInstallLink()` tells you whether to show a paste screen, without a prompt; the clipboard is also cleared after a pasted
+match; `debugLogging`; README notes on presenting screens. Android: no code changes.
 
 **1.0.1** — iOS: `resolvePasted(_:timeout:)` returns the result of a paste; `.onDemand` clipboard mode with `checkClipboard()`; `isNewInstall`
 option for updating users; privacy manifest. Android: no code changes.
