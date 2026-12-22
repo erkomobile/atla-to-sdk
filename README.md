@@ -122,7 +122,7 @@ AtlaLink.configure(publishableKey: "atla_pk_live_…", options: o)
 | `clipboard` | When the clipboard is checked |
 |---|---|
 | `.automatic` (default) | about 0.6 s after `configure`, on the first launch |
-| `.onDemand` | when you call `AtlaLink.checkClipboard()` |
+| `.onDemand` | when you call `AtlaLink.checkClipboard()`, on the first launch |
 | `.manual` | never; you pass what the user pasted |
 | `.off` | never; no first-open matching on iPhone |
 
@@ -139,13 +139,16 @@ await AtlaLink.checkClipboard()        // a match also arrives in onLink
 // Shows nothing to the user; true only on the first launch of a new install with a probable web link on the clipboard
 if await AtlaLink.hasPendingInstallLink() { showPasteScreen() } else { showOnboarding() }
 
-// The user pasted
+// The user pasted — in every case close the paste screen first, then present the next one
 switch await AtlaLink.resolvePasted(text) {
-case .matched: closePasteScreen()      // onLink opens the page — do not route here too
-case .noMatch: showOnboarding()        // not an atla.to link, or already used / expired
-case .pending: showOnboarding()        // no answer in 5 s (timeout: parameter); a match can still arrive in onLink
+case .matched: closePasteScreen()                       // onLink opens the page — do not route here too
+case .noMatch: closePasteScreen(then: showOnboarding)   // not an atla.to link, or already used / expired
+case .pending: closePasteScreen(then: showOnboarding)   // no answer in 5 s (timeout: parameter); a match can still arrive in onLink
 }
 ```
+
+Call `hasPendingInstallLink()` on your first screen, after `configure` (before it, it returns `false`), and once more right before you show the
+paste screen: on a cold start the Universal Link may arrive a moment after launch.
 
 After a match the SDK clears the clipboard if it was not changed in the meantime (`clearClipboardAfterMatch`).
 

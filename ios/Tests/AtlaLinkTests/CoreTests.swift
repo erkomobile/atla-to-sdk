@@ -309,6 +309,28 @@ final class CoreTests: XCTestCase {
     }
 
     @MainActor
+    func testOnDemandIsFirstLaunchOnlyEvenIfTheAppNeverChecked() async {
+        for pasteFirst in [false, true] {
+            let store = MemStore()
+            let one = core(FakeTransport([ok(match: "clipboard")]), store: store, mode: .onDemand)
+            await one.firstOpen(pasteboard: FakePasteboard(nil)) // the automatic call at launch
+            if pasteFirst { _ = await one.pasted(tokenURL) }
+            let pb = FakePasteboard("https://example.com/x")
+            let two = core(FakeTransport([]), store: store, mode: .onDemand)
+            let pending = await two.hasPendingInstallLink(pasteboard: pb)
+            XCTAssertFalse(pending, "second launch, pasteFirst=\(pasteFirst)")
+            let out = await two.firstOpen(pasteboard: pb, requested: true)
+            XCTAssertEqual(out, .noMatch)
+            XCTAssertEqual(pb.reads, 0, "no paste prompt days later")
+        }
+    }
+
+    func testPendingInstallLinkBeforeConfigureReturnsFalse() async {
+        let r = await AtlaLink.hasPendingInstallLink()
+        XCTAssertFalse(r)
+    }
+
+    @MainActor
     func testPasteKeepsClipboardWithoutMatchOrWithoutLink() async {
         let pb = FakePasteboard(tokenURL)
         _ = await core(FakeTransport([status(404)]), mode: .manual).pasted(tokenURL, pasteboard: pb)

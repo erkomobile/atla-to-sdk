@@ -95,16 +95,19 @@ public enum AtlaLink {
 
     /// Should the app show its paste screen (or call `checkClipboard()`)? Shows nothing to the user and does not read the clipboard.
     /// `true` only on the first launch of a new install, when no link opened the app and the clipboard holds a probable web link — which may still
-    /// turn out not to be an atla.to link. Call after `configure`.
+    /// turn out not to be an atla.to link. Call it on your first screen, after `configure` (before it: `false`), and once more right before you
+    /// show the paste screen: a Universal Link of a cold start may arrive a moment after launch.
     public static func hasPendingInstallLink() async -> Bool {
-        await withCheckedContinuation { c in
+        guard Registry.shared.isConfigured else { return false }
+        return await withCheckedContinuation { c in
             Registry.shared.run { c.resume(returning: await $0.hasPendingInstallLink(pasteboard: Registry.systemPasteboard())) }
         }
     }
 
     private static let logger = Logger(subsystem: "to.atla.link", category: "AtlaLink")
 
-    /// `ClipboardMode.onDemand`: run the first-open pasteboard check now. Works once per install; later calls return `.noMatch` and read nothing.
+    /// `ClipboardMode.onDemand`: run the first-open pasteboard check now. Works once, on the first launch after installation; later calls return
+    /// `.noMatch` and read nothing. Call after `configure`.
     /// Waits for the user's answer if iOS shows "Allow Paste".
     @discardableResult
     public static func checkClipboard() async -> ClipboardResult {
@@ -162,6 +165,7 @@ final class Registry: @unchecked Sendable {
     private var hosts: [String] = []
     private var monitor: NWPathMonitor?
 
+    var isConfigured: Bool { lock.lock(); defer { lock.unlock() }; return core != nil }
     var linkHosts: [String] { lock.lock(); defer { lock.unlock() }; return hosts }
 
     func install(_ c: Core) {

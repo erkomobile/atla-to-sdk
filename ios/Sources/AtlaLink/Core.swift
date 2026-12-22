@@ -176,13 +176,13 @@ actor Core {
 
     // MARK: first open
 
-    /// Once per install: if no Universal Link opened the app, look at the pasteboard for a link copied by the download page.
-    /// `requested` = the app called `checkClipboard()`; in `onDemand` mode the automatic call at launch leaves the check open for it.
+    /// First launch only, once: if no Universal Link opened the app, look at the pasteboard for a link copied by the download page.
+    /// `requested` = the app called `checkClipboard()`; in `onDemand` mode the automatic call at launch leaves the check open for it until the app is closed.
     @discardableResult
     func firstOpen(pasteboard: PasteboardReading?, requested: Bool = false) async -> Outcome {
-        if store.bool(forKey: Self.firstOpenKey) { return .noMatch }
+        if !firstLaunch || checked { return .noMatch }
+        store.set(true, forKey: Self.firstOpenKey) // first launch only, in every mode — also when the app never asks
         if config.isNewInstall, config.clipboard == .onDemand, !requested { return .noMatch }
-        store.set(true, forKey: Self.firstOpenKey)
         if config.clipboard != .manual { checked = true }
         guard config.isNewInstall, !directSeen, config.clipboard == .automatic || config.clipboard == .onDemand, let pb = pasteboard else { return .noMatch }
         guard let raw = await pb.probableURLString(), let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return .noMatch }
