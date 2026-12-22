@@ -10,7 +10,7 @@ let package = Package(
         .library(name: "AtlaLink", targets: ["AtlaLink"]),
     ],
     targets: [
-        .target(name: "AtlaLink", path: "ios/Sources/AtlaLink"),
+        .target(name: "AtlaLink", path: "ios/Sources/AtlaLink", resources: [.copy("PrivacyInfo.xcprivacy")]),
         .testTarget(name: "AtlaLinkTests", dependencies: ["AtlaLink"], path: "ios/Tests/AtlaLinkTests"),
     ],
     swiftLanguageVersions: [.v5]

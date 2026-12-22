@@ -5,17 +5,29 @@ import Network
 
 public enum AtlaLink {
     /// SDK version sent as `sdkVersion` (shown in atla.to → app → Setup → SDK).
-    public static let version = "1.0.0"
+    public static let version = "1.0.1"
 
     /// First-open pasteboard behaviour (iPhone only).
     public enum ClipboardMode: Sendable {
         /// On the first launch, if no Universal Link opened the app, check the pasteboard once for a link copied by the download page.
         /// iOS shows "Allow Paste" only when a web link is on the pasteboard (checked with `detectPatterns` first, which shows nothing).
         case automatic
-        /// Never read the pasteboard; pass what the user pasted (for example from a `UIPasteControl`) to `AtlaLink.handlePasted(_:)`.
+        /// Same check as `automatic`, but only when the app calls `AtlaLink.checkClipboard()` — for example after your tracking (ATT) prompt,
+        /// so two system prompts never overlap.
+        case onDemand
+        /// Never read the pasteboard; pass what the user pasted (for example from a `UIPasteControl`) to `AtlaLink.resolvePasted(_:)`.
         case manual
         /// No first-open matching on iPhone.
         case off
+    }
+
+    /// What happened to a pasted or checked link. A matched link is also delivered to `onLink` — route it in one place only.
+    public enum ClipboardResult: Sendable, Equatable {
+        case matched(AtlaDeepLink)
+        /// Not an atla.to first-open link, or the token was already used or has expired. Final: continue with your normal flow.
+        case noMatch
+        /// No answer yet (slow network or offline). The SDK keeps trying; a match arrives later in `onLink`.
+        case pending
     }
 
     public struct Options: Sendable {
@@ -26,13 +38,16 @@ public enum AtlaLink {
         public var clearClipboardAfterMatch = true
         /// Your link host(s), for example `["myapp.atla.mobile"]`. Empty = accept any https link (the server still checks the host).
         public var linkHosts: [String] = []
+        /// Set to `false` when the user already had your app before this version (for example, saved data exists). The SDK cannot tell an update
+        /// from a new install, so without this an updating user may be asked for paste permission once.
+        public var isNewInstall = true
         public init() {}
     }
 
     /// Call once at launch (App `init` / `application(_:didFinishLaunchingWithOptions:)`), before `handle`.
     public static func configure(publishableKey: String, options: Options = Options()) {
         let cfg = Config(key: publishableKey, baseURL: options.apiBaseURL, platform: "ios", sdkVersion: version, clipboard: options.clipboard,
-                         clearClipboardAfterMatch: options.clearClipboardAfterMatch, linkHosts: options.linkHosts.map { $0.lowercased() })
+                         clearClipboardAfterMatch: options.clearClipboardAfterMatch, linkHosts: options.linkHosts.map { $0.lowercased() }, isNewInstall: options.isNewInstall)
         let core = Core(config: cfg, transport: URLSessionTransport(timeout: 10), store: DefaultsStore())
         Registry.shared.install(core)
     }
@@ -60,9 +75,64 @@ public enum AtlaLink {
         return handle(url)
     }
 
-    /// `ClipboardMode.manual`: pass the pasted string (for example from `UIPasteControl`).
+    /// `ClipboardMode.manual`: pass the pasted string (for example from `UIPasteControl`). Use `resolvePasted(_:timeout:)` to learn the result.
     public static func handlePasted(_ string: String) {
-        Registry.shared.run { await $0.pasted(string) }
+        Registry.shared.run { _ = await $0.pasted(string) }
+    }
+
+    /// `ClipboardMode.manual`: like `handlePasted(_:)`, but returns the result, so a paste screen can close at once when nothing matches.
+    /// Returns `.pending` after `timeout` seconds; the request goes on in the background.
+    public static func resolvePasted(_ string: String, timeout: TimeInterval = 5) async -> ClipboardResult {
+        await firstResult(timeout: timeout) { done in
+            Registry.shared.run { done(ClipboardResult(await $0.pasted(string))) }
+        }
+    }
+
+    /// `ClipboardMode.onDemand`: run the first-open pasteboard check now. Works once per install; later calls return `.noMatch` and read nothing.
+    /// Waits for the user's answer if iOS shows "Allow Paste".
+    @discardableResult
+    public static func checkClipboard() async -> ClipboardResult {
+        await firstResult(timeout: nil) { done in
+            Registry.shared.run { done(ClipboardResult(await $0.firstOpen(pasteboard: Registry.systemPasteboard(), requested: true))) }
+        }
+    }
+
+    /// Resumes with whichever comes first: the work's result or the timeout. The work is not cancelled.
+    static func firstResult(timeout: TimeInterval?, _ start: (@escaping @Sendable (ClipboardResult) -> Void) -> Void) async -> ClipboardResult {
+        await withCheckedContinuation { c in
+            let once = Once(c)
+            start { once.resume($0) }
+            if let timeout {
+                Task {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, min(timeout, 3600)) * 1_000_000_000))
+                    once.resume(.pending)
+                }
+            }
+        }
+    }
+}
+
+extension AtlaLink.ClipboardResult {
+    init(_ o: Outcome) {
+        switch o {
+        case .matched(let l): self = .matched(l)
+        case .noMatch: self = .noMatch
+        case .retryLater: self = .pending
+        }
+    }
+}
+
+/// Resumes a continuation exactly once.
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var c: CheckedContinuation<AtlaLink.ClipboardResult, Never>?
+    init(_ c: CheckedContinuation<AtlaLink.ClipboardResult, Never>) { self.c = c }
+    func resume(_ r: AtlaLink.ClipboardResult) {
+        lock.lock()
+        let k = c
+        c = nil
+        lock.unlock()
+        k?.resume(returning: r)
     }
 }
 

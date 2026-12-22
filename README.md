@@ -22,12 +22,12 @@ app — and it only resolves links of this app. It is not your account API key.
 
 ### Install
 
-Xcode › File › Add Package Dependencies › `https://github.com/erkomobile/atla-to-sdk` › Dependency Rule: Up to Next Major, `1.0.0`.
+Xcode › File › Add Package Dependencies › `https://github.com/erkomobile/atla-to-sdk` › Dependency Rule: Up to Next Major, `1.0.1`.
 
 Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/erkomobile/atla-to-sdk", from: "1.0.0")
+.package(url: "https://github.com/erkomobile/atla-to-sdk", from: "1.0.1")
 // target dependency:
 .product(name: "AtlaLink", package: "atla-to-sdk")
 ```
@@ -114,9 +114,42 @@ On the **first launch only**, if no Universal Link opened the app, the SDK:
 ```swift
 var o = AtlaLink.Options()
 o.linkHosts = ["myapp.atla.mobile"]   // recommended: ignore other links on the clipboard
-o.clipboard = .manual                  // never read the clipboard; pass a UIPasteControl result to AtlaLink.handlePasted(_:)
+o.clipboard = .onDemand                // see the table below; the default is .automatic
+o.isNewInstall = !userHasSavedData     // false for people who update from a version without AtlaLink
 AtlaLink.configure(publishableKey: "atla_pk_live_…", options: o)
 ```
+
+| `clipboard` | When the clipboard is checked |
+|---|---|
+| `.automatic` (default) | about 0.6 s after `configure`, on the first launch |
+| `.onDemand` | when you call `AtlaLink.checkClipboard()` |
+| `.manual` | never; you pass what the user pasted |
+| `.off` | never; no first-open matching on iPhone |
+
+**Your app shows the tracking (ATT) prompt at launch?** Use `.onDemand`, so "Allow Paste" and the tracking prompt do not overlap:
+
+```swift
+await ATTrackingManager.requestTrackingAuthorization()
+await AtlaLink.checkClipboard()        // a match also arrives in onLink
+```
+
+**Your app has its own paste screen?** Use `.manual`; `resolvePasted` tells you when to close it:
+
+```swift
+switch await AtlaLink.resolvePasted(text) {
+case .matched: break                   // onLink opens the page — do not route here too
+case .noMatch: showOnboarding()        // not an atla.to link, or already used / expired
+case .pending: showOnboarding()        // no answer in 5 s (timeout: parameter); a match can still arrive in onLink
+}
+```
+
+**Updating users.** iOS does not tell the SDK whether a first launch is a new install or an update. Without `isNewInstall = false`, a person who
+updates to your first version with AtlaLink may see "Allow Paste" once if a web link is on the clipboard.
+
+### Privacy manifest
+
+The package includes `PrivacyInfo.xcprivacy`: no tracking; `UserDefaults` (reason CA92.1) for the first-open flag and the offline queue; product
+interaction, not linked to the user (atla.to counts link opens and installs). Xcode adds it to your app's privacy report.
 
 ## 3 · Android
 
@@ -134,7 +167,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.erkomobile:atla-to-sdk:1.0.0")
+    implementation("com.github.erkomobile:atla-to-sdk:1.0.1")
 }
 ```
 
@@ -201,7 +234,7 @@ If your company ships its own SDK, embed AtlaLink and keep one owner for each jo
 | `configure(publishableKey:)` — once, at launch | your SDK (take the key from your own setup call) |
 | `onLink` — the single callback | your SDK; translate `slug` / `params` into your own routing and expose your own callback to the app |
 | Forward Universal / App Links (`handle(url)` · `handle(activity)` · `handle(intent)`) | your SDK, from the hooks it already receives |
-| Clipboard on first launch (iOS) | AtlaLink by default; if your SDK shows its own paste screen, set `clipboard = .manual` and call `handlePasted(_:)` |
+| Clipboard on first launch (iOS) | AtlaLink by default; if your SDK shows its own paste screen, set `clipboard = .manual` and call `resolvePasted(_:)` |
 | Install Referrer (Android) | AtlaLink by default; set `installReferrer = false` only if your SDK already reads it and calls the API itself |
 
 Rules: register exactly one `onLink` handler (the last registration wins), and do not let the app register its own. Links that arrive before
@@ -245,6 +278,13 @@ clipboard / referrer once, retries and duplicate protection are up to your app.
    → `.clipboard`. A second open does not match again (the token works once).
 4. **First open, Android:** the referrer only comes from a real Play install — use an internal testing track (sideloaded builds have none) → `REFERRER`.
 5. atla.to → your app → Setup → SDK shows **Connected** with the last request; the link row shows opens and installs.
+
+## Changelog
+
+**1.0.1** — iOS: `resolvePasted(_:timeout:)` returns the result of a paste; `.onDemand` clipboard mode with `checkClipboard()`; `isNewInstall`
+option for updating users; privacy manifest. Android: no code changes.
+
+**1.0.0** — first release.
 
 ## Development
 

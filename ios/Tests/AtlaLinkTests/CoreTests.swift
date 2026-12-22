@@ -66,9 +66,9 @@ let tokenURL = "https://myapp.atla.mobile/winter?atla_t=Ab3_-xYz09QwErTy"
 
 final class CoreTests: XCTestCase {
     private func core(_ t: FakeTransport, store: KeyValueStore = MemStore(), clock: TestClock = TestClock(), mode: AtlaLink.ClipboardMode = .automatic,
-                      hosts: [String] = []) -> Core {
+                      hosts: [String] = [], newInstall: Bool = true) -> Core {
         let cfg = Config(key: "atla_pk_test_AAAAAAAAAAAAAAAAAAAAAAAA_AAAAAA", baseURL: URL(string: "https://api.example.test/v1")!, platform: "ios",
-                         sdkVersion: "1.0.0", clipboard: mode, clearClipboardAfterMatch: true, linkHosts: hosts)
+                         sdkVersion: "1.0.0", clipboard: mode, clearClipboardAfterMatch: true, linkHosts: hosts, isNewInstall: newInstall)
         return Core(config: cfg, transport: t, store: store, sleep: { _ in }, now: { clock.t })
     }
 
@@ -98,8 +98,13 @@ final class CoreTests: XCTestCase {
         let (ra, rb) = await (a, b)
         XCTAssertEqual(ra, rb)
         XCTAssertEqual(t.calls, 1, "onOpenURL + continueUserActivity for the same open → one request")
-        _ = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        let delivered = expectation(description: "one delivery")
+        delivered.assertForOverFulfill = true
+        await c.setHandler { _ in delivered.fulfill() }
+        let again = await c.resolve(.url("https://myapp.atla.mobile/winter"))
+        XCTAssertEqual(again, ra, "a repeat reports the same link")
         XCTAssertEqual(t.calls, 1, "repeat within the duplicate window")
+        await fulfillment(of: [delivered], timeout: 2)
     }
 
     func testRepeatAfterWindowResolvesAgain() async {
@@ -207,10 +212,64 @@ final class CoreTests: XCTestCase {
     func testManualPaste() async {
         let t = FakeTransport([ok(match: "clipboard")])
         let c = core(t, mode: .manual)
-        await c.pasted("  " + tokenURL + "\n")
+        let hit = await c.pasted("  " + tokenURL + "\n")
+        if case .matched(let l) = hit { XCTAssertEqual(l.match, .clipboard) } else { XCTFail("matched") }
         XCTAssertEqual(t.bodies.first?["clipboardToken"], tokenURL)
-        await c.pasted("hello")
+        let other = await c.pasted("hello")
+        XCTAssertEqual(other, .noMatch)
         XCTAssertEqual(t.calls, 1)
+        let used = await core(FakeTransport([status(404)]), mode: .manual).pasted(tokenURL)
+        XCTAssertEqual(used, .noMatch, "used token — the app is told")
+        let off = await core(FakeTransport([offline, offline, offline, offline]), mode: .manual).pasted(tokenURL)
+        XCTAssertEqual(AtlaLink.ClipboardResult(off), .pending)
+    }
+
+    func testResultTimeoutIsPendingAndLateResultIsIgnored() async {
+        let r = await AtlaLink.firstResult(timeout: 0.05) { done in
+            Task { try? await Task.sleep(nanoseconds: 200_000_000); done(.noMatch) }
+        }
+        XCTAssertEqual(r, .pending)
+        let fast = await AtlaLink.firstResult(timeout: 5) { done in done(.noMatch); done(.pending) }
+        XCTAssertEqual(fast, .noMatch)
+        try? await Task.sleep(nanoseconds: 250_000_000) // the late call must not resume twice (would crash)
+    }
+
+    @MainActor
+    func testOnDemandWaitsForTheApp() async {
+        let store = MemStore()
+        let t = FakeTransport([ok(match: "clipboard")])
+        let pb = FakePasteboard(tokenURL)
+        let c = core(t, store: store, mode: .onDemand)
+        await c.firstOpen(pasteboard: pb)
+        XCTAssertEqual(pb.reads, 0, "nothing at launch")
+        let out = await c.firstOpen(pasteboard: pb, requested: true)
+        if case .matched = out {} else { XCTFail("matched") }
+        XCTAssertTrue(pb.cleared)
+        let second = await c.firstOpen(pasteboard: pb, requested: true)
+        XCTAssertEqual(second, .noMatch)
+        XCTAssertEqual(pb.reads, 1, "once per install")
+    }
+
+    @MainActor
+    func testUpdatingUserIsNeverAsked() async {
+        for mode in [AtlaLink.ClipboardMode.automatic, .onDemand] {
+            let store = MemStore()
+            let pb = FakePasteboard(tokenURL)
+            let c = core(FakeTransport([]), store: store, mode: mode, newInstall: false)
+            await c.firstOpen(pasteboard: pb)
+            await c.firstOpen(pasteboard: pb, requested: true)
+            await core(FakeTransport([]), store: store, mode: mode).firstOpen(pasteboard: pb, requested: true) // a later launch
+            XCTAssertEqual(pb.reads, 0, "\(mode)")
+        }
+    }
+
+    func testPrivacyManifestIsBundledAndValid() throws {
+        let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/AtlaLink/PrivacyInfo.xcprivacy")
+        let p = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: src), format: nil) as? [String: Any])
+        XCTAssertEqual(p["NSPrivacyTracking"] as? Bool, false)
+        let api = try XCTUnwrap((p["NSPrivacyAccessedAPITypes"] as? [[String: Any]])?.first)
+        XCTAssertEqual(api["NSPrivacyAccessedAPITypeReasons"] as? [String], ["CA92.1"])
     }
 
     func testTokenPattern() {

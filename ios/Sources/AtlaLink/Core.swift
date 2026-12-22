@@ -10,6 +10,7 @@ struct Config: Sendable {
     var clipboard: AtlaLink.ClipboardMode
     var clearClipboardAfterMatch: Bool
     var linkHosts: [String]
+    var isNewInstall: Bool = true
     var maxAttempts: Int = 4
     var baseDelay: Double = 1.0
     var duplicateWindow: TimeInterval = 3
@@ -42,7 +43,7 @@ actor Core {
     private var handler: (@MainActor @Sendable (AtlaDeepLink) -> Void)?
     private var buffered: [AtlaDeepLink] = []
     private var inFlight: [String: Task<Outcome, Never>] = [:]
-    private var recent: [String: Date] = [:]
+    private var recent: [String: (at: Date, link: AtlaDeepLink)] = [:]
     private var directSeen = false
     private(set) var requestCount = 0
 
@@ -76,20 +77,21 @@ actor Core {
 
     // MARK: resolve
 
-    /// One result per signal: concurrent calls share the request; a repeat within `duplicateWindow` after delivery is ignored.
+    /// One result per signal: concurrent calls share the request; a repeat within `duplicateWindow` returns the same link
+    /// without a new request or a second delivery.
     @discardableResult
     func resolve(_ s: Signal) async -> Outcome {
         if case .url = s { directSeen = true }
         if let t = inFlight[s.key] { return await t.value }
-        if let at = recent[s.key], now().timeIntervalSince(at) < config.duplicateWindow { return .noMatch }
+        if let r = recent[s.key], now().timeIntervalSince(r.at) < config.duplicateWindow { return .matched(r.link) }
         let task = Task { await self.perform(s) }
         inFlight[s.key] = task
         let out = await task.value
         inFlight[s.key] = nil
-        recent = recent.filter { now().timeIntervalSince($0.value) < config.duplicateWindow }
+        recent = recent.filter { now().timeIntervalSince($0.value.at) < config.duplicateWindow }
         switch out {
         case .matched(let l):
-            recent[s.key] = now()
+            recent[s.key] = (now(), l)
             deliver(l)
         case .retryLater: enqueue(s)
         case .noMatch: break
@@ -159,20 +161,24 @@ actor Core {
     // MARK: first open
 
     /// Once per install: if no Universal Link opened the app, look at the pasteboard for a link copied by the download page.
-    func firstOpen(pasteboard: PasteboardReading?) async {
-        if store.bool(forKey: Self.firstOpenKey) { return }
+    /// `requested` = the app called `checkClipboard()`; in `onDemand` mode the automatic call at launch leaves the check open for it.
+    @discardableResult
+    func firstOpen(pasteboard: PasteboardReading?, requested: Bool = false) async -> Outcome {
+        if store.bool(forKey: Self.firstOpenKey) { return .noMatch }
+        if config.isNewInstall, config.clipboard == .onDemand, !requested { return .noMatch }
         store.set(true, forKey: Self.firstOpenKey)
-        guard !directSeen, config.clipboard == .automatic, let pb = pasteboard else { return }
-        guard let raw = await pb.probableURLString(), let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return }
+        guard config.isNewInstall, !directSeen, config.clipboard == .automatic || config.clipboard == .onDemand, let pb = pasteboard else { return .noMatch }
+        guard let raw = await pb.probableURLString(), let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return .noMatch }
         let out = await resolve(.clipboard(candidate))
         if case .matched = out, config.clearClipboardAfterMatch {
             await pb.clear(ifEquals: raw)
         }
+        return out
     }
 
     /// Manual mode (UIPasteControl / paste button): the app passes what the user pasted.
-    func pasted(_ raw: String) async {
-        guard let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return }
-        await resolve(.clipboard(candidate))
+    func pasted(_ raw: String) async -> Outcome {
+        guard let candidate = Token.clipboardCandidate(raw, hosts: config.linkHosts) else { return .noMatch }
+        return await resolve(.clipboard(candidate))
     }
 }

@@ -11,7 +11,7 @@ android {
     defaultConfig {
         minSdk = 21
         consumerProguardFiles("consumer-rules.pro")
-        buildConfigField("String", "SDK_VERSION", "\"1.0.0\"")
+        buildConfigField("String", "SDK_VERSION", "\"1.0.1\"")
     }
     buildFeatures { buildConfig = true }
     compileOptions {
@@ -41,7 +41,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.github.erkomobile"
                 artifactId = "atla-to-sdk"
-                version = "1.0.0"
+                version = "1.0.1"
             }
         }
     }
